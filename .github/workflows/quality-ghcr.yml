@@ -1,0 +1,103 @@
+name: Quality image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-ghcr-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.repository == 'woopencri/sub2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test single-sample scheduling and notifications
+        working-directory: tools/quality
+        run: |
+          python -m pip install --disable-pip-version-check lmfpd==0.2.2
+          python -m unittest -v test_direct
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Test account selection and model cooldown
+        working-directory: backend
+        run: |
+          go test -count=1 -run '^TestQualityProbe' ./internal/service ./internal/handler/admin
+          go test -tags unit -count=1 -run '^TestScopedAdminRegisteredRoutesEnforceDefaultDenyAndAccountScope$' ./internal/server/routes
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set release metadata
+        id: meta
+        shell: bash
+        run: |
+          version=$(tr -d '[:space:]' < backend/cmd/server/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish the fork
+        uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/woopencri/sub2api:latest
+            ghcr.io/woopencri/sub2api:quality
+            ghcr.io/woopencri/sub2api:${{ steps.meta.outputs.version }}-quality
+            ghcr.io/woopencri/sub2api:sha-${{ steps.meta.outputs.commit }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}-quality
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}-quality
+            DATE=${{ steps.meta.outputs.date }}
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+          cache-from: type=gha,scope=quality-image
+          cache-to: type=gha,scope=quality-image,mode=max,ignore-error=true
+      - name: Verify both published architectures
+        shell: bash
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "ghcr.io/woopencri/sub2api@$DIGEST" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | contains(["amd64", "arm64"])'
+          echo "Published ghcr.io/woopencri/sub2api@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
