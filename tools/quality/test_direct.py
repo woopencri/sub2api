@@ -35,6 +35,8 @@ class Tests(unittest.TestCase):
         self.tg = []
         self.calls = []
         self.blocks = []
+        self.protocol = 2
+        self.scope = 'account'
         self.answers = []
         self.state = 'ok'
         self.mismatch = self.fail_write = False
@@ -53,7 +55,7 @@ class Tests(unittest.TestCase):
         if req.method == 'GET':
             self.assertTrue(req.url.path.endswith('/quality-candidates'))
             page = int(req.url.params['page'])
-            data.update(protocol=1, more=page == 1, items=[] if page == 1 else [
+            data.update(protocol=self.protocol, cooldown_scope='account', more=page == 1, items=[] if page == 1 else [
                 {'id': i, 'name': '测试' + str(i)} for i in self.ids])
         else:
             aid = int(req.url.path.split('/')[-2])
@@ -68,7 +70,10 @@ class Tests(unittest.TestCase):
             else:
                 self.assertTrue(req.url.path.endswith('/quality-cooldown'))
                 self.assertEqual(body['prediction'], q.DOWNGRADE)
+                self.assertEqual(body['scope'], 'account')
+                self.assertEqual(body['cooldown_seconds'], self.cfg.cooldown_seconds)
                 self.blocks.append(aid)
+                data['scope'] = self.scope
                 data.update(state='unconfirmed' if self.fail_write else 'verified', until='2099-01-01T00:00:00Z')
         return httpx.Response(200, json={'code': 0, 'data': data})
 
@@ -99,6 +104,36 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.blocks, [15])
         self.assertIn('测试15', self.tg[0])
         self.assertIn('24 小时', self.tg[0])
+        self.assertIn('整号临时不可调度', self.tg[0])
+        self.assertIn('所有模型', self.tg[0])
+
+    def test_fractional_cooldown(self):
+        with patch.dict(os.environ, {'QUALITY_COOLDOWN_HOURS': '0.5'}):
+            self.cfg.cooldown_seconds = q.cooldown_seconds()
+        self.assertEqual(self.cfg.cooldown_seconds, 1800)
+        self.answers = [q.DOWNGRADE]
+        self.assertEqual(self.job()['results'][0]['cooldown_seconds'], 1800)
+        self.assertIn('30 分钟', self.tg[0])
+        self.assertEqual(self.cfg.hours, 6)
+
+    def test_invalid_duration(self):
+        for value in ('-1', '0', 'NaN', 'inf', '0.001', '8761', 'bad'):
+            with patch.dict(os.environ, {'QUALITY_COOLDOWN_HOURS': value}), self.assertRaises(q.CheckError):
+                q.cooldown_seconds()
+
+    def test_old_server_fails_before_probe(self):
+        self.protocol = 1
+        with self.assertRaisesRegex(q.CheckError, '更新'):
+            self.job()
+        self.assertFalse(self.calls or self.blocks or self.tg)
+
+    def test_wrong_cooldown_scope_is_not_success(self):
+        self.scope = 'model'
+        self.answers = [q.DOWNGRADE]
+        report = self.job(1)
+        self.assertIn('整号停调未确认', self.tg[0])
+        self.assertNotIn('until', report['results'][0])
+        self.assertNotIn('cooldown_scope', report['results'][0])
 
     def test_retry(self):
         self.answers = ['', q.MODEL]

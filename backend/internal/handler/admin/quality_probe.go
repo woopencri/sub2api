@@ -49,7 +49,7 @@ func (h *AccountHandler) QualityCandidates(c *gin.Context) {
 		}
 	}
 	// Pagination follows the unfiltered pages so even empty intermediate pages are traversable.
-	response.Success(c, gin.H{"protocol": 1, "model": service.QualityModel, "items": items, "more": int64(page*size) < total})
+	response.Success(c, gin.H{"protocol": 2, "cooldown_scope": service.TempUnschedScopeAccount, "model": service.QualityModel, "items": items, "more": int64(page*size) < total})
 }
 
 func (h *AccountHandler) QualityProbe(c *gin.Context) {
@@ -80,13 +80,15 @@ func (h *AccountHandler) QualityCooldown(c *gin.Context) {
 	var in struct {
 		Model      string `json:"model"`
 		Prediction string `json:"prediction"`
+		Scope      string `json:"scope"`
+		Seconds    int64  `json:"cooldown_seconds"`
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
-	if err != nil || id <= 0 || c.ShouldBindJSON(&in) != nil || in.Model != service.QualityModel || in.Prediction != service.QualityLuna {
+	if err != nil || id <= 0 || c.ShouldBindJSON(&in) != nil || in.Model != service.QualityModel || in.Prediction != service.QualityLuna || in.Scope != service.TempUnschedScopeAccount || !service.ValidQualityCooldown(in.Seconds) {
 		response.BadRequest(c, "invalid quality cooldown")
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-	response.Success(c, h.accountTestService.QualityCooldown(ctx, id))
+	response.Success(c, h.accountTestService.QualityCooldown(ctx, id, in.Seconds))
 }

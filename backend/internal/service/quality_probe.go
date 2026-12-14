@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -17,6 +18,10 @@ import (
 const QualityModel = "gpt-6.3-astra"
 const QualityLuna = "gpt-5.6-luna"
 
+func ValidQualityCooldown(seconds int64) bool {
+	return seconds >= 60 && seconds <= 365*24*60*60
+}
+
 type QualityResult struct {
 	ID            int64      `json:"account_id"`
 	Name          string     `json:"account_name"`
@@ -24,6 +29,7 @@ type QualityResult struct {
 	State         string     `json:"state"`
 	Text          string     `json:"text,omitempty"`
 	ResponseModel string     `json:"response_model,omitempty"`
+	Scope         string     `json:"scope,omitempty"`
 	Until         *time.Time `json:"until,omitempty"`
 }
 
@@ -189,31 +195,54 @@ func readQualityStream(body io.Reader) (string, string, error) {
 	return "", "", invalid
 }
 
-func (s *AccountTestService) QualityCooldown(ctx context.Context, id int64) QualityResult {
-	out := QualityResult{ID: id, Model: QualityModel, State: "unconfirmed"}
+// QualityCooldown pauses the entire account. QualityModel identifies the probe only.
+func (s *AccountTestService) QualityCooldown(ctx context.Context, id, seconds int64) QualityResult {
+	out := QualityResult{ID: id, Model: QualityModel, Scope: TempUnschedScopeAccount, State: "unconfirmed"}
+	if !ValidQualityCooldown(seconds) {
+		return out
+	}
 	a, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil || a == nil || a.ID != id || !a.IsOpenAI() || a.IsShadow() || a.GetMappedModel(QualityModel) != QualityModel || canonicalOpenAIAccountSchedulingModel(a, QualityModel) != QualityModel {
 		return out
 	}
 	out.Name = a.Name
 	now := time.Now().UTC().Truncate(time.Second)
-	until := now.Add(24 * time.Hour)
-	if prev := a.modelRateLimitResetAt(QualityModel); prev != nil && !prev.Before(until) {
-		out.Until = prev
+	until := now.Add(time.Duration(seconds) * time.Second)
+	if prev := a.TempUnschedulableUntil; prev != nil && !prev.Before(until) {
 		out.State = "preserved"
+		out.Until = prev
 		return out
 	}
-	reason, _ := json.Marshal(TempUnschedState{Scope: TempUnschedScopeModel, Model: QualityModel, UntilUnix: until.Unix(), TriggeredAtUnix: now.Unix(), MatchedKeyword: QualityLuna, RuleIndex: -1, ErrorMessage: "Dubias single sample: " + QualityLuna})
-	if err := s.accountRepo.SetModelRateLimit(ctx, id, QualityModel, until, string(reason)); err != nil {
+	state := &TempUnschedState{
+		Scope: TempUnschedScopeAccount, UntilUnix: until.Unix(), TriggeredAtUnix: now.Unix(),
+		MatchedKeyword: QualityLuna, RuleIndex: -1,
+		ErrorMessage: "Dubias single sample: " + QualityModel + " -> " + QualityLuna,
+	}
+	reason, err := json.Marshal(state)
+	if err != nil {
+		return out
+	}
+	// The repository conditionally extends the deadline and refreshes the scheduler snapshot.
+	if err := s.accountRepo.SetTempUnschedulable(ctx, id, until, string(reason)); err != nil {
 		return out
 	}
 	fresh, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil || fresh == nil || fresh.ID != id {
+	if err != nil || fresh == nil || fresh.ID != id || fresh.TempUnschedulableUntil == nil || fresh.TempUnschedulableUntil.Before(until) {
 		return out
 	}
-	if t := fresh.modelRateLimitResetAt(QualityModel); t != nil && !t.Before(until) {
-		out.Until = t
-		out.State = "verified"
+	out.Until = fresh.TempUnschedulableUntil
+	out.State = "verified"
+	if out.Until.After(until) {
+		out.State = "preserved"
+	}
+	if gw := s.openaiGatewayService; gw != nil {
+		gw.BlockAccountScheduling(fresh, *out.Until, "temp_unschedulable")
+		// Another writer may have established a longer pause. Do not cache our reason in its place.
+		if rl := gw.rateLimitService; rl != nil && rl.tempUnschedCache != nil && fresh.TempUnschedulableReason == string(reason) {
+			if err := rl.tempUnschedCache.SetTempUnsched(ctx, id, state); err != nil {
+				slog.Warn("quality_temp_unsched_cache_failed", "account_id", id, "error", err)
+			}
+		}
 	}
 	return out
 }

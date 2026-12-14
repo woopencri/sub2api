@@ -14,17 +14,33 @@ import (
 
 type qualityFakeRepo struct {
 	AccountRepository
-	a      *Account
-	writes int
+	a         *Account
+	writes    int
+	noPersist bool
 }
 
 func (r *qualityFakeRepo) GetByID(_ context.Context, id int64) (*Account, error) { return r.a, nil }
-func (r *qualityFakeRepo) SetModelRateLimit(_ context.Context, id int64, scope string, t time.Time, reasons ...string) error {
-	if id != r.a.ID || scope != QualityModel {
-		panic("wrong account or scope")
+func (r *qualityFakeRepo) SetTempUnschedulable(_ context.Context, id int64, until time.Time, reason string) error {
+	if id != r.a.ID {
+		panic("wrong account")
 	}
 	r.writes++
-	setAccountModelRateLimitSnapshot(r.a, scope, t, reasons[0], time.Now())
+	if !r.noPersist {
+		r.a.TempUnschedulableUntil = &until
+		r.a.TempUnschedulableReason = reason
+	}
+	return nil
+}
+
+type qualityCache struct {
+	TempUnschedCache
+	id    int64
+	state *TempUnschedState
+}
+
+func (c *qualityCache) SetTempUnsched(_ context.Context, id int64, state *TempUnschedState) error {
+	c.id = id
+	c.state = state
 	return nil
 }
 
@@ -60,16 +76,64 @@ func TestQualityProbeEligibility(t *testing.T) {
 func TestQualityProbeCooldown(t *testing.T) {
 	a := qualityAccount()
 	r := &qualityFakeRepo{a: a}
-	s := AccountTestService{accountRepo: r}
+	cache := &qualityCache{}
+	gateway := &OpenAIGatewayService{rateLimitService: &RateLimitService{tempUnschedCache: cache}}
+	s := AccountTestService{accountRepo: r, openaiGatewayService: gateway}
 	ctx := context.Background()
-	setAccountModelRateLimitSnapshot(a, "other", time.Now().Add(time.Hour), "abc", time.Now())
-	x := s.QualityCooldown(ctx, a.ID)
-	if x.State != "verified" || x.Until == nil || time.Until(*x.Until) < 23*time.Hour+59*time.Minute || time.Until(*x.Until) > 24*time.Hour || a.IsSchedulableForModel(QualityModel) || !a.IsSchedulableForModel(QualityLuna) || a.modelRateLimitReason("other") != "abc" {
+	setAccountModelRateLimitSnapshot(a, "other", time.Now().Add(48*time.Hour), "abc", time.Now())
+	shorter := time.Now().Add(time.Hour)
+	a.TempUnschedulableUntil = &shorter
+	x := s.QualityCooldown(ctx, a.ID, 86400)
+	if x.State != "verified" || x.Scope != TempUnschedScopeAccount || x.Until == nil || time.Until(*x.Until) < 23*time.Hour+59*time.Minute || time.Until(*x.Until) > 24*time.Hour {
 		t.Fatal(x)
 	}
-	setAccountModelRateLimitSnapshot(a, QualityModel, time.Now().Add(48*time.Hour), "abc", time.Now())
-	if s.QualityCooldown(ctx, a.ID).State != "preserved" || r.writes != 1 {
-		t.Fatal("shortened cooldown")
+	if a.IsSchedulable() || a.IsSchedulableForModel(QualityModel) || a.IsSchedulableForModel(QualityLuna) || QualityEligible(ctx, a) || !gateway.isOpenAIAccountRuntimeBlocked(a) {
+		t.Fatal("account must be blocked across models")
+	}
+	if !a.Schedulable || !a.IsActive() || a.modelRateLimitResetAt(QualityModel) != nil || a.modelRateLimitReason("other") != "abc" {
+		t.Fatal("unexpected change to permanent settings or model limits")
+	}
+	if cache.id != a.ID || cache.state == nil || cache.state.Scope != "account" || cache.state.UntilUnix != x.Until.Unix() || gjson.Get(a.TempUnschedulableReason, "scope").String() != "account" {
+		t.Fatal("missing account state")
+	}
+	past := time.Now().Add(-time.Minute)
+	a.TempUnschedulableUntil = &past
+	if !a.IsSchedulableForModel(QualityModel) || !a.IsSchedulableForModel(QualityLuna) || a.IsSchedulableForModel("other") {
+		t.Fatal("expiry must leave unrelated model restrictions in place")
+	}
+	longer := time.Now().Add(48 * time.Hour)
+	a.TempUnschedulableUntil = &longer
+	if got := s.QualityCooldown(ctx, a.ID, 86400); got.State != "preserved" || got.Until != &longer || r.writes != 1 {
+		t.Fatal("shortened existing account pause")
+	}
+}
+
+func TestQualityProbeCustomAccountCooldown(t *testing.T) {
+	a := qualityAccount()
+	r := &qualityFakeRepo{a: a}
+	s := AccountTestService{accountRepo: r}
+	ctx := context.Background()
+	for _, seconds := range []int64{-1, 0, 59, 31536001} {
+		if x := s.QualityCooldown(ctx, a.ID, seconds); x.State != "unconfirmed" || r.writes != 0 {
+			t.Fatal(x)
+		}
+	}
+	x := s.QualityCooldown(ctx, a.ID, 1800)
+	if x.State != "verified" || x.Until == nil || time.Until(*x.Until) < 29*time.Minute || time.Until(*x.Until) > 30*time.Minute {
+		t.Fatal(x)
+	}
+	if got := gjson.Get(a.TempUnschedulableReason, "until_unix").Int() - gjson.Get(a.TempUnschedulableReason, "triggered_at_unix").Int(); got != 1800 {
+		t.Fatal(got)
+	}
+}
+
+func TestQualityProbeCooldownRequiresAccountReadback(t *testing.T) {
+	a := qualityAccount()
+	setAccountModelRateLimitSnapshot(a, QualityModel, time.Now().Add(48*time.Hour), "old", time.Now())
+	r := &qualityFakeRepo{a: a, noPersist: true}
+	s := AccountTestService{accountRepo: r}
+	if x := s.QualityCooldown(context.Background(), a.ID, 86400); x.State != "unconfirmed" || x.Until != nil || r.writes != 1 {
+		t.Fatal(x)
 	}
 }
 

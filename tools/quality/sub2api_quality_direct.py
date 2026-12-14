@@ -44,6 +44,24 @@ def required(name):
     return value
 
 
+def cooldown_seconds():
+    raw = os.getenv('QUALITY_COOLDOWN_HOURS', '').strip() or '24'
+    try:
+        hours = float(raw)
+    except ValueError:
+        raise CheckError('QUALITY_COOLDOWN_HOURS 请填写小时数，例如 0.5 或 24') from None
+    if not 1 / 60 <= hours <= 8760:
+        raise CheckError('QUALITY_COOLDOWN_HOURS 超出范围，最短 1 分钟，最长 8760 小时')
+    return round(hours * 3600)
+
+
+def format_duration(seconds):
+    if seconds % 3600 == 0:
+        return f'{seconds // 3600} 小时'
+    minutes, rest = divmod(seconds, 60)
+    return f'{minutes} 分钟' + (f' {rest} 秒' if rest else '')
+
+
 class Config:
     def __init__(self):
         base = required('SUB2API_BASE_URL').rstrip('/')
@@ -60,6 +78,7 @@ class Config:
         self.chat = os.getenv('TELEGRAM_CHAT_ID', '').strip()
         self.budget = integer('QUALITY_MAX_REQUESTS', 5, 1, 3000)
         self.hours = integer('QUALITY_RECHECK_HOURS', 6, 1, 8760)
+        self.cooldown_seconds = cooldown_seconds()
         self.group = integer('QUALITY_GROUP_ID', 0, 0, 10**18 - 1)
         self.interval = integer('QUALITY_INTERVAL', 2, 0, 600)
         self.timeout = integer('QUALITY_TIMEOUT', 190, 5, 1200)
@@ -135,7 +154,9 @@ def candidates(client, cfg):
     accounts = {}
     for page in range(1, 10001):
         data = api(client, cfg, 'quality-candidates', page=page, page_size=100, group=cfg.group)
-        if data.get('protocol') != 1 or not isinstance(data.get('items'), list) or type(data.get('more')) is not bool:
+        if data.get('protocol') != 2 or data.get('cooldown_scope') != 'account':
+            raise CheckError('当前镜像不支持整号临时停调，请更新 Sub2API quality 镜像后再运行')
+        if not isinstance(data.get('items'), list) or type(data.get('more')) is not bool:
             raise CheckError('候选列表协议不匹配')
         for item in data['items']:
             aid = item['id']
@@ -162,18 +183,24 @@ def score(detector, challenge, text):
 
 def handle_flag(client, cfg, row):
     aid = row['id']
+    row['cooldown_seconds'] = cfg.cooldown_seconds
     try:
-        result = api(client, cfg, f'{aid}/quality-cooldown', {'model': MODEL, 'prediction': DOWNGRADE})
-        if result.get('account_id') != aid or result.get('state') not in ('verified', 'preserved'):
-            raise CheckError('冷却写入未确认')
+        result = api(client, cfg, f'{aid}/quality-cooldown',
+                     {'model': MODEL, 'prediction': DOWNGRADE, 'scope': 'account',
+                      'cooldown_seconds': cfg.cooldown_seconds})
+        if (result.get('account_id') != aid or result.get('scope') != 'account'
+                or result.get('state') not in ('verified', 'preserved')):
+            raise CheckError('整号临时停调写入未确认')
         until = datetime.fromisoformat(result['until'].replace('Z', '+00:00'))
         if until.utcoffset() is None or until.timestamp() <= time.time():
             raise CheckError('冷却时间异常')
         row['until'] = until.isoformat()
-        action = '已核验 24 小时模型冷却' if result['state'] == 'verified' else '保留已有更长冷却'
+        row['cooldown_scope'] = 'account'
+        action = (f'已核验整号临时不可调度 {format_duration(cfg.cooldown_seconds)}（所有模型）'
+                  if result['state'] == 'verified' else '保留已有更长的整号停调（所有模型）')
         action += f'\n预计恢复 {until.astimezone(BEIJING):%Y-%m-%d %H:%M:%S}（北京时间）'
     except (CheckError, httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
-        action = '停调未确认，请人工核查。' + (str(exc) if isinstance(exc, CheckError) else type(exc).__name__)
+        action = '整号停调未确认，请人工核查。' + (str(exc) if isinstance(exc, CheckError) else type(exc).__name__)
     text = (f'🔴 Sub2API 单题降智提醒\n账号 {row["name"]}（ID {aid}）\n请求 {MODEL}\n'
             f'指纹第一名 {DOWNGRADE}（单样本，无校准概率）\n{action}')
     row['cooldown_status'] = action
@@ -223,13 +250,14 @@ def run(cfg, client, detector, db, preview=False):
     print(f'候选 {len(accounts)}，正常免测 {len(accounts)-len(due)}，待检测 {len(due)}，免测 {cfg.hours} 小时')
     if cfg.targets - accounts.keys():
         print('指定账号不在可用列表', sorted(cfg.targets - accounts.keys()))
+    print('降智后整号临时停调', format_duration(cfg.cooldown_seconds))
     if preview:
         for aid in due:
             print(f'  {accounts[aid]}（ID {aid}）')
         print('预览完成，未发送模型请求，未修改冷却')
         return 0
     if not cfg.bot or not cfg.chat:
-        print('警告：Telegram 变量不完整，命中 Luna 仍会执行冷却')
+        print('警告：Telegram 变量不完整，命中 Luna 仍会执行整号临时停调')
     report = {'time': datetime.now(timezone.utc).isoformat(), 'bank': detector.built_at,
               'model': MODEL, 'due': len(due), 'requests': 0, 'results': []}
     failed = False
