@@ -120,7 +120,7 @@ func (s *AccountTestService) QualityProbe(ctx context.Context, id int64, prompt,
 	if err != nil {
 		return out
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == 429 {
 			out.State = "upstream_limited"
@@ -159,7 +159,7 @@ func readQualityStream(body io.Reader) (string, string, error) {
 		observer.ObserveOpenAI(b, typ)
 		switch typ {
 		case "response.output_text.delta":
-			text.WriteString(event.Get("delta").String())
+			_, _ = text.WriteString(event.Get("delta").String())
 			if text.Len() > 65536 {
 				return "", "", invalid
 			}
@@ -172,7 +172,7 @@ func readQualityStream(body io.Reader) (string, string, error) {
 					if item.Get("type").String() == "message" {
 						for _, part := range item.Get("content").Array() {
 							if part.Get("type").String() == "output_text" {
-								text.WriteString(part.Get("text").String())
+								_, _ = text.WriteString(part.Get("text").String())
 							}
 						}
 					}
