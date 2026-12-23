@@ -33,11 +33,11 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
-      - name: Test account selection and model cooldown
+      - name: Test account selection, candidate route and account cooldown
         working-directory: backend
         run: |
           go test -count=1 -run '^TestQualityProbe' ./internal/service ./internal/handler/admin
-          go test -tags unit -count=1 -run '^TestScopedAdminRegisteredRoutesEnforceDefaultDenyAndAccountScope$' ./internal/server/routes
+          go test -tags unit -count=1 -run '^(TestQualityProbeCandidatesRoute|TestScopedAdminRegisteredRoutesEnforceDefaultDenyAndAccountScope)$' ./internal/server/routes
 
   publish:
     needs: test
