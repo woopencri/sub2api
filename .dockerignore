@@ -83,3 +83,6 @@ deploy/redis_data/
 .claude/
 issues/
 CLAUDE.md
+
+# Keep local-only tooling out of the repository and image context.
+tools/quality/
